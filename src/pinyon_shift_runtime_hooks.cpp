@@ -1007,7 +1007,7 @@ static void WheelkitMultiscreenSpike() {
 // Wheelkit three views: the title's culling frustum (sub_823EAED0 builds six
 // outward planes: left +0, right +16, top +32, bottom +48, far +64, near +80,
 // each normal and distance; a sphere is in when n.c + d <= r) keeps what the
-// side screens see. Its left and right planes pass every point; the GPU's
+// side screens see. Its left, right, top and bottom planes pass every point; the GPU's
 // projection stays as the title builds it.
 extern "C" REX_FUNC(__imp__sub_823EAED0);
 extern "C" REX_FUNC(sub_823EAED0) {
@@ -1029,10 +1029,10 @@ extern "C" REX_FUNC(sub_823EAED0) {
         "forza-horizon: three views: the culling frustum widened ({} calls, frustum {:08X}, caller {:08X})", call,
         frustum, caller));
   }
-  // While %LOCALAPPDATA%\Wheelkit\forza-horizon\cull-off.on exists (looked for every half second), every plane but
-  // the far one passes: the reference, captured in the same run a moment after the shipped picture.
+  // While %LOCALAPPDATA%\Wheelkit\forza-horizon\cull-narrow.on exists (looked for every half second), only the left
+  // and right planes pass, as up to 0.9.6: the same-run comparison for the outer edges and the frame time.
   static std::atomic<int64_t> checked_ms{0};
-  static std::atomic<bool> all_planes{false};
+  static std::atomic<bool> narrow{false};
   const int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                              std::chrono::steady_clock::now().time_since_epoch())
                              .count();
@@ -1040,21 +1040,47 @@ extern "C" REX_FUNC(sub_823EAED0) {
     checked_ms.store(now_ms, std::memory_order_relaxed);
     const char* local = std::getenv("LOCALAPPDATA");
     std::error_code error;
-    all_planes.store(local && std::filesystem::exists(std::filesystem::path(local) / "Wheelkit" / "forza-horizon" /
-                                                         "cull-off.on",
-                                                     error),
-                     std::memory_order_relaxed);
+    narrow.store(local && std::filesystem::exists(std::filesystem::path(local) / "Wheelkit" / "forza-horizon" /
+                                                     "cull-narrow.on",
+                                                 error),
+                 std::memory_order_relaxed);
   }
-  for (const uint32_t plane : {0u, 16u, 32u, 48u, 64u, 80u}) {
-    // Left and right only: the near plane (through the eye) stays, or everything behind the camera is drawn too and
-    // the renderer's lists overflow; turning it off showed no gain at the side screens' outer edges (1.78 % either way).
-    if (!all_planes.load(std::memory_order_relaxed) && plane >= 32u) break;
-    if (all_planes.load(std::memory_order_relaxed) && plane == 64u) continue;   // the reference keeps the far plane: the same distance as shipped
+  // Left, right, top and bottom pass; the far and the near plane stay. A turned side screen looks up to about 90 degrees
+  // from the centre's axis, where the centre's top and bottom planes (through the eye, at its vertical field of view)
+  // leave only a thin band at eye height: the ground, grass and trees at the outer end of each side screen were culled
+  // (owner, 2026-11-28). No plane through the eye bounds the three views' tops at once (together they span more than
+  // 180 degrees), so the planes pass everything. The near plane stays: without it everything behind the camera is drawn
+  // too and the renderer's lists overflow.
+  const bool only_sides = narrow.load(std::memory_order_relaxed);
+  for (const uint32_t plane : {0u, 16u, 32u, 48u}) {
+    if (only_sides && plane >= 32u) break;
     StoreGuestF32(frustum + plane, 0.0f);
     StoreGuestF32(frustum + plane + 4u, 0.0f);
     StoreGuestF32(frustum + plane + 8u, 0.0f);
     StoreGuestF32(frustum + plane + 12u, -1.0e30f);
   }
+}
+#endif
+
+#if PINYON_SHIFT_WHEELKIT
+// Wheelkit: the game's Shifting assist from the rig profile at the point the title sets it. The player's settings take
+// Shifting (+601: 0 Automatic, 1 Manual, 2 Manual with clutch) through this setter when a profile loads (sub_8248BD68,
+// sub_8252CF80), and the car builders read it (sub_8256C8F0) when they build the car. On 2026-11-28 the profile load after
+// the opening drive set it back to Automatic and the first race's car was built with it 7 s before the once-a-second
+// check below set Manual again: the race drove on the automatic gearbox with a Manual profile.
+extern "C" REX_FUNC(__imp__sub_82568CA8);
+extern "C" REX_FUNC(sub_82568CA8) {
+  const int wanted = pinyon_shift::wheelkit::WantedShifting();
+  if (wanted >= 0 && ctx.r4.u8 != uint8_t(wanted)) {
+    static std::atomic<uint32_t> notes{0};
+    if (notes.fetch_add(1, std::memory_order_relaxed) < 20) {
+      pinyon_shift::wheelkit::Note(fmt::format(
+          "forza-horizon: the game's profile load set Shifting to {}; kept at {} for the rig profile (caller {:08X})",
+          int(ctx.r4.u8), wanted, uint32_t(ctx.lr)));
+    }
+    ctx.r4.u64 = uint64_t(wanted);
+  }
+  __imp__sub_82568CA8(ctx, base);
 }
 #endif
 
@@ -5008,11 +5034,15 @@ void PinyonShiftThrottleRenderJobs(PPCRegister& r1) {
     const uint32_t n = escapes.fetch_add(1, std::memory_order_relaxed) + 1;
     const uint32_t queue = LoadGuestU32(r1.u32 + 228);
     if ((n <= 20 || n % 50 == 0) && PinyonShiftGuestRangeReadable(queue + 60, 92u)) {
+      // The job the title's escape then releases without running it (its callback +236, arguments +244 and +252,
+      // object +260 of the producer's frame): which work a hard stutter drops (issues forza-horizon-0010, -0013).
       REXLOG_WARN("Render job queue {:08X} still full after 2 s (escape {}): +60 {:08X} count +128 {} "
-                  "limit +132 {} +136 {} +144 {} flags +148 {:02X} +149 {:02X}",
+                  "limit +132 {} +136 {} +144 {} flags +148 {:02X} +149 {:02X}; dropped job callback {:08X} "
+                  "arguments {:08X} {:08X} object {:08X}",
                   queue, n, LoadGuestU32(queue + 60), LoadGuestU32(queue + 128),
                   LoadGuestU32(queue + 132), LoadGuestU32(queue + 136), int32_t(LoadGuestU32(queue + 144)),
-                  LoadGuestU8(queue + 148), LoadGuestU8(queue + 149));
+                  LoadGuestU8(queue + 148), LoadGuestU8(queue + 149), LoadGuestU32(r1.u32 + 236),
+                  LoadGuestU32(r1.u32 + 244), LoadGuestU32(r1.u32 + 252), LoadGuestU32(r1.u32 + 260));
     }
   }
 
