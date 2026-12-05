@@ -48,7 +48,7 @@ WK_FUNCTIONS(X)
 #undef X
 
 // This build's version, by Wheelkit's scheme (games/forza-horizon in the Wheelkit repository), not upstream's.
-constexpr const char* kVersion = "0.9.7-alpha";
+constexpr const char* kVersion = "0.9.9-alpha";
 // The game's force level: what reaches the wheel at Steering strength 50 as a share of what the game asks for
 // (forceTune.gain; art of rally at 50 is the reference). 0.4 from the owner's drive of 2026-11-21 23:10 at 0.8 (118 s
 // above 12 km/h: p95 0.59, p99 0.76, peak 0.80 against art of rally's 0.284, 0.404, 0.936; "much too strong", issue
@@ -275,6 +275,11 @@ class WheelDriver final : public rex::input::InputDriver, public rex::input::xin
       if (held(WK_ACTION_NAV_DOWN)) buttons |= X_INPUT_GAMEPAD_DPAD_DOWN;
       if (held(WK_ACTION_NAV_LEFT)) buttons |= X_INPUT_GAMEPAD_DPAD_LEFT;
       if (held(WK_ACTION_NAV_RIGHT)) buttons |= X_INPUT_GAMEPAD_DPAD_RIGHT;
+      // My rig's Pad A to Pad Y: straight to the pad's face buttons, for the prompts no other control reaches (X).
+      if (held(WK_ACTION_PAD_A)) buttons |= X_INPUT_GAMEPAD_A;
+      if (held(WK_ACTION_PAD_B)) buttons |= X_INPUT_GAMEPAD_B;
+      if (held(WK_ACTION_PAD_X)) buttons |= X_INPUT_GAMEPAD_X;
+      if (held(WK_ACTION_PAD_Y)) buttons |= X_INPUT_GAMEPAD_Y;
       pad.buttons = buttons;
       pad.thumb_lx = int16_t(std::lround(std::clamp(s.steer, -1.0f, 1.0f) * 32767.0f));
       pad.right_trigger = uint8_t(std::lround(std::clamp(s.throttle, 0.0f, 1.0f) * 255.0f));
