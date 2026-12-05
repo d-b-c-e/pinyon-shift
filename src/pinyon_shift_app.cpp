@@ -7,6 +7,7 @@
 #include "audio_mix.h"
 #include "dlc/rally_audio_probe.h"
 #include "guest_native/retire_code.h"
+#include "native_renderer/graphics_hooks.h"
 #include "dlc/rally_pace_notes.h"
 
 #include <algorithm>
@@ -59,6 +60,7 @@
 #include "native_renderer/shader_capture.h"
 #include "pinyon_shift_diagnostics.h"
 #include "platform/display_hdr.h"
+#include "platform/graphics_probe.h"
 #include "platform/host_platform.h"
 #include "pinyon_shift_runtime_hooks.h"
 #include "config/default_keys.h"
@@ -71,6 +73,7 @@
 #include "mod/overlay_device.h"
 #include "save/car_cards.h"
 #include "save_backups.h"
+#include "cvar_cycle.h"
 #include "achievements/achievement_progress.h"
 #include "achievements/achievement_strings.h"
 #include "ui/achievement_icons.h"
@@ -107,7 +110,7 @@ REXCVAR_DEFINE_BOOL(pinyon_shift_touch_controls, REX_PLATFORM_ANDROID, "Pinyon S
                     "On-screen controls for touch screens: a steering stick, throttle, brake "
                     "and buttons, shown on a touch and hidden after a while without one")
     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
-REXCVAR_DEFINE_UINT32(pinyon_shift_config_schema, 29, "Pinyon Shift",
+REXCVAR_DEFINE_UINT32(pinyon_shift_config_schema, 30, "Pinyon Shift",
                       "Pinyon Shift host configuration schema version");
 REXCVAR_DEFINE_STRING(enabled_mods, "", "Mods",
                       "Mods to load from <state>/mods, in order, separated by commas. With any "
@@ -133,6 +136,15 @@ REXCVAR_DEFINE_BOOL(pinyon_shift_repair_car_cards, true, "Pinyon Shift",
 REXCVAR_DEFINE_INT32(pinyon_shift_save_backup_slots, 10, "Pinyon Shift",
                      "Save backups to keep; older ones are deleted")
     .range(1, 100)
+    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+REXCVAR_DEFINE_STRING(pinyon_shift_sync_folder, "", "Pinyon Shift",
+                      "A folder a sync app (Syncthing, Dropbox, OneDrive...) keeps in step "
+                      "between devices; the save and achievements are shared through it "
+                      "(docs/SAVE_SYNC.md). Empty: off")
+    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+REXCVAR_DEFINE_STRING(pinyon_shift_device_name, "", "Pinyon Shift",
+                      "This device's name as other devices show it in SAVE SYNC; empty uses "
+                      "the computer's name")
     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
 REXCVAR_DEFINE_BOOL(pinyon_shift_achievement_sound, true, "Pinyon Shift",
                     "Play the game's own HUD reward sound when an achievement unlocks");
@@ -181,7 +193,10 @@ std::filesystem::path LongHostPath(std::filesystem::path path) {
 // selections to Vulkan. The legacy backend remains available to developers.
 // Schema 29 writes every keyboard bind into the file: new files get the
 // driving-first keys (#432), older ones the keys they already had.
-constexpr uint32_t kConfigSchema = 29;
+// Schema 30 turns the host presentation limit off again: the menu's one
+// FRAME RATE row now sets only the game's render limit, so a limit saved
+// from the retired FRAME RATE LIMIT row would drop rendered frames unseen.
+constexpr uint32_t kConfigSchema = 30;
 
 // For START IN SINGLE PLAYER, armed once the settings are loaded.
 std::filesystem::path g_user_data_root;
@@ -226,7 +241,15 @@ std::string DefaultConfigText() {
             "fh1_msaa_single_sample = true\n"
             "draw_resolution_scale_x = 1\n"
             "draw_resolution_scale_y = 1\n"
-            "clear_memory_page_state = false\n";
+            "clear_memory_page_state = false\n"
+#if defined(_WIN32)
+            // LOW-SPEC 60's shader translation (settings_menu.cpp, GRAPHICS
+            // PRESET); PERFORMANCE 120 machines are set back below.
+            "spirv_specialize_texture_signs = true\n"
+            "spirv_fast_pixel_math = true\n"
+            "spirv_implicit_lod_2d = true\n"
+#endif
+            ;
   return output.str();
 }
 
@@ -303,6 +326,28 @@ bool EnsureSupportedConfig(const std::filesystem::path& path, bool& created,
                                  backup_error);
       const std::string repaired =
           std::regex_replace(config_text, bare_profile_fields, "$1$2\"$3\"");
+      if (backup_error || !pinyon_shift::config::WriteAtomically(path, repaired)) {
+        return false;
+      }
+      config_text = repaired;
+      migrated = true;
+    }
+  }
+  // FRAME GENERATION wrote its choice unquoted (`present_frame_generation =
+  // off`) in the 2026-11-16 builds. toml++ then rejects the whole file and
+  // the SDK starts on its defaults: no FRAME RATE limit, the 60 fps present
+  // cap, 1x scale. Quote the value.
+  {
+    const std::regex bare_frame_generation(
+        R"((^|\n)(\s*present_frame_generation\s*=\s*)([A-Za-z0-9_]+)(?=\s*(?:#[^\n]*)?(?:\r?\n|$)))");
+    if (std::regex_search(config_text, bare_frame_generation)) {
+      std::filesystem::path backup = path;
+      backup += ".framegeneration.bak";
+      std::error_code backup_error;
+      std::filesystem::copy_file(path, backup, std::filesystem::copy_options::overwrite_existing,
+                                 backup_error);
+      const std::string repaired =
+          std::regex_replace(config_text, bare_frame_generation, "$1$2\"$3\"");
       if (backup_error || !pinyon_shift::config::WriteAtomically(path, repaired)) {
         return false;
       }
@@ -408,7 +453,7 @@ bool EnsureSupportedConfig(const std::filesystem::path& path, bool& created,
         std::regex::icase);
     migrated_text = std::regex_replace(migrated_text,
                                        rejected_interpolation_pattern, "\n");
-    if (schema < 27) {
+    if (schema < 30) {
       migrated_text = std::regex_replace(
           migrated_text,
           std::regex(R"((host_present_fps_limit\s*=\s*)\d+)",
@@ -711,6 +756,42 @@ void PinyonShiftApp::OnConfigurePaths(rex::PathConfig& paths) {
   // can open the files.
   pinyon_shift::SaveBackups::ApplyPendingRestore(paths.user_data_root,
                                                  state_root / "backups" / "saves");
+  // Save sync, also before the title reads its saves and the runtime its
+  // achievement unlocks: a save another device continued from this one's
+  // is put in place, and every device's unlocks are merged. It works on the
+  // player's own save (<state>/user), never a modded profile. The settings
+  // file is loaded only after this, so its values are read here when the
+  // command line did not set them.
+  {
+    const auto setting = [&](const char* name, std::string value) {
+      if (rex::cvar::GetFlagSource(name) == rex::cvar::Source::kDefault) {
+        if (auto text = pinyon_shift::config::ReadFile(paths.config_path)) {
+          if (auto saved = pinyon_shift::config::GetValue(*text, name)) {
+            value = *saved;
+            if (value.size() >= 2 && value.front() == '"' && value.back() == '"') {
+              value = value.substr(1, value.size() - 2);
+            }
+          }
+        }
+      }
+      return value;
+    };
+    const std::string sync_folder =
+        setting("pinyon_shift_sync_folder", REXCVAR_GET(pinyon_shift_sync_folder));
+    // A scripted route plays a seed's copy of a save (tools/create-render-seed.py
+    // copies the settings too): it must never publish that save or load one.
+    const bool scripted_route =
+        pinyon_shift::diagnostics::EnvironmentPath("PINYON_SHIFT_FH1_RENDER_TEST_SCRIPT")
+            .has_value();
+    if (!sync_folder.empty() && scripted_route) {
+      REXLOG_INFO("Save sync: off for this scripted route");
+    } else if (!sync_folder.empty()) {
+      save_sync_ = std::make_unique<pinyon_shift::SaveSync>(
+          paths.user_data_root, state_root, rex::to_path(sync_folder),
+          setting("pinyon_shift_device_name", REXCVAR_GET(pinyon_shift_device_name)));
+      sync_startup_ = save_sync_->Startup();
+    }
+  }
   if (REXCVAR_GET(pinyon_shift_repair_car_cards)) {
     const size_t repaired = pinyon_shift::save::QuarantineStripedCarCards(
         paths.user_data_root, state_root / "backups" / "car-cards");
@@ -912,6 +993,29 @@ void PinyonShiftApp::OnPreSetup(rex::RuntimeConfig& config) {
     pinyon_shift::diagnostics::RecordEvent("config.gpu_backend_defaulted",
                                            {{"from", "any"}, {"to", "vulkan"}});
   }
+#if defined(_WIN32)
+  // D11-2.1: a PC whose GPU has no Vulkan 1.3 driver but does have Direct3D
+  // feature level 11_0 (AMD TeraScale, Intel Ivy Bridge to Broadwell, NVIDIA Fermi and Kepler)
+  // starts on the experimental Direct3D 11 backend for this run instead of
+  // failing. The settings file keeps "vulkan", so a later driver update goes
+  // back to Vulkan by itself.
+  if (config.gpu_plugin == "fh1" && rex::cvar::GetFlagByName("gpu_backend") == "vulkan" &&
+      !pinyon_shift::fh1_render_test::Enabled()) {
+    const uint32_t vulkan = pinyon_shift::platform::BestVulkanDeviceApiVersion();
+    const bool vulkan13 = (vulkan >> 22) > 1 || ((vulkan >> 22) == 1 && ((vulkan >> 12) & 0x3FF) >= 3);
+    if (!vulkan13 && pinyon_shift::platform::HasDirect3D11FeatureLevel11()) {
+      rex::cvar::SetFlagByName("gpu_backend", "d3d11");
+      REXLOG_INFO("No Vulkan 1.3 device (best {}.{}); using the Direct3D 11 backend", vulkan >> 22,
+                  (vulkan >> 12) & 0x3FF);
+      pinyon_shift::diagnostics::RecordEvent(
+          "config.gpu_backend_fallback",
+          {{"from", "vulkan"},
+           {"to", "d3d11"},
+           {"vulkan_version",
+            std::to_string(vulkan >> 22) + "." + std::to_string((vulkan >> 12) & 0x3FF)}});
+    }
+  }
+#endif
   pinyon_shift::fh1_render_test::Configure(config);
   pinyon_shift::rally::ConfigureAudioProbe(config);
   // WINDOWS HDR: before the swapchain is made, so the presenter is offered
@@ -1017,7 +1121,14 @@ bool PinyonShiftApp::SetupPresentation() {
   }
   pinyon_shift::diagnostics::RecordEvent("graphics.unavailable",
                                          {{"gpu_backend", rex::cvar::GetFlagByName("gpu_backend")}});
-  if (!pinyon_shift::fh1_render_test::Enabled()) {
+  if (!pinyon_shift::fh1_render_test::Enabled() &&
+      rex::cvar::GetFlagByName("gpu_backend") == "d3d11") {
+    pinyon_shift::platform::ShowFatalError(
+        "Graphics unavailable",
+        "Pinyon Shift could not start the experimental Direct3D 11 backend, which it "
+        "uses when the GPU has no Vulkan 1.3 driver. Install the newest graphics "
+        "driver, then retry; the runtime log (logs/runtime.log) names the step that failed.");
+  } else if (!pinyon_shift::fh1_render_test::Enabled()) {
     pinyon_shift::platform::ShowFatalError(
         "Graphics unavailable",
         "Pinyon Shift could not start the graphics device. It needs a GPU whose "
@@ -1155,6 +1266,7 @@ void PinyonShiftApp::OpenSettingsMenu() {
   pinyon_shift::ui::SettingsServices services;
   services.achievements = [this] { return CreateAchievementsMenu(); };
   services.save_backups = save_backups_.get();
+  services.save_sync = save_sync_.get();
 #if !defined(__ANDROID__)
   // Android leaves through the system's back and home gestures.
   services.quit = [this] { QuitFromMenu(); };
@@ -1184,6 +1296,11 @@ void PinyonShiftApp::OpenSettingsMenu() {
     auto* graphics = runtime() ? runtime()->graphics_system() : nullptr;
     auto* presenter = graphics ? graphics->presenter() : nullptr;
     return presenter ? presenter->GetUpscalers() : rex::ui::GetSpatialUpscalerInfos();
+  };
+  services.frame_generators = [this]() -> std::vector<rex::ui::UpscalerInfo> {
+    auto* graphics = runtime() ? runtime()->graphics_system() : nullptr;
+    auto* presenter = graphics ? graphics->presenter() : nullptr;
+    return presenter ? presenter->GetFrameGenerators() : std::vector<rex::ui::UpscalerInfo>{};
   };
   services.save_photo = [this] {
     pinyon_shift::ui::SavePhoto(runtime() && runtime()->graphics_system()
@@ -1267,6 +1384,16 @@ void PinyonShiftApp::OnPostSetup() {
 #endif
       pinyon_shift::wheelkit::Attach(graphics ? graphics->presenter() : nullptr, device, window(),
                                      [this] { OpenSettingsMenu(); });
+    });
+  }
+#endif
+#if !defined(__ANDROID__)
+  // The pointer hides over the game window after a few idle seconds and
+  // comes back when the mouse moves (#1076). Mouse capture hides it and
+  // then restores this.
+  if (window()) {
+    window()->app_context().CallInUIThreadDeferred([this] {
+      if (window()) window()->SetCursorVisibility(rex::ui::Window::CursorVisibility::kAutoHidden);
     });
   }
 #endif
@@ -1493,7 +1620,38 @@ void PinyonShiftApp::OnPostSetup() {
         pinyon_shift::diagnostics::StateRoot() / "user",
         pinyon_shift::diagnostics::StateRoot() / "backups" / "saves",
         size_t(std::max(1, REXCVAR_GET(pinyon_shift_save_backup_slots))));
+    // Each snapshot is a copy of the saves taken while they were still, so
+    // sync publishes from it, never from files the title may be writing.
+    if (save_sync_) {
+      save_backups_->SetOnSnapshot(
+          [sync = save_sync_.get()](const std::filesystem::path& copy) { sync->Export(copy); });
+    }
     save_backups_->Start();
+  }
+  if (save_sync_) {
+    save_sync_->Watch([this](const std::vector<pinyon_shift::SaveSync::Remote>& news,
+                             bool first_poll) {
+      if (first_poll) {
+        if (sync_startup_.folder_unavailable) {
+          PostToast("SAVE SYNC", "THE SYNC FOLDER IS NOT REACHABLE",
+                    "This session's progress stays on this device");
+          return;
+        }
+        if (!sync_startup_.imported_from.empty()) {
+          PostToast("SAVE SYNC", "LOADED THE SAVE FROM " + sync_startup_.imported_from,
+                    "This device's previous save is in SAVE BACKUPS");
+        }
+      }
+      for (const auto& remote : news) {
+        if (remote.relation == pinyon_shift::SaveSync::Relation::kDiverged) {
+          PostToast("SAVE SYNC", "YOUR SAVE ALSO CHANGED ON " + remote.device_name,
+                    "Choose which to keep: SETTINGS > PROFILE > SAVE SYNC");
+        } else {
+          PostToast("SAVE SYNC", "A NEWER SAVE FROM " + remote.device_name + " IS WAITING",
+                    "It loads when the game next starts");
+        }
+      }
+    });
   }
   // Now, not on first use, so the title's first message box already gets
   // the host dialogs.
@@ -1506,6 +1664,7 @@ void PinyonShiftApp::OnPostSetup() {
   pinyon_shift::music::Install([this](std::function<void()> task) {
     if (window()) window()->app_context().CallInUIThreadDeferred(std::move(task));
   });
+  pinyon_shift::cvar_cycle::Start();
   pinyon_shift::ui::ApplyMasterVolume();
   rex::cvar::RegisterChangeCallback(
       "pinyon_shift_master_volume",
@@ -1574,6 +1733,19 @@ void PinyonShiftApp::ApplyFirstRunHardwareDefaults(const rex::ui::vulkan::Vulkan
   if (capable) {
     settings = {{"present_effect", "\"fsr\""}, {"pinyon_shift_fh1_render_fps_limit", "120"}};
   }
+  // Written to the config only: settings that need a restart, because the
+  // shader translator and pipeline cache have read them by now.
+  std::vector<std::pair<const char*, const char*>> next_launch;
+#if defined(_WIN32)
+  // The new config has LOW-SPEC 60's shader translation settings; PERFORMANCE
+  // 120 sets the SDK's desktop defaults (settings_menu.cpp, GRAPHICS PRESET),
+  // from the second launch.
+  if (capable) {
+    next_launch = {{"spirv_specialize_texture_signs", "false"},
+                   {"spirv_fast_pixel_math", "false"},
+                   {"spirv_implicit_lod_2d", "false"}};
+  }
+#endif
   // MALI_BACKLOG MT-1.6: an Arm Mali GPU starts at SCENE SHADING > COARSE.
   // Its frame is decided by fragment work in the scene; coarse shading saved
   // 2.0-2.5 ms of a 20-23 ms frame on a Mali-G720 (Galaxy Tab S10 Ultra).
@@ -1585,12 +1757,15 @@ void PinyonShiftApp::ApplyFirstRunHardwareDefaults(const rex::ui::vulkan::Vulkan
          "\"1024/32/4x/d1+0/32/4x/c3=2x2,0/16/1x/d1+720/16/1x/c0=2x2\""});
     settings.push_back({"fh1_coarse_shading_alpha_test", "true"});
   }
-  if (!settings.empty() && host_config_ && host_config_->Load()) {
+  if ((!settings.empty() || !next_launch.empty()) && host_config_ && host_config_->Load()) {
     for (const auto& [name, literal] : settings) {
       host_config_->Set(name, literal);
       std::string value = literal;
       std::erase(value, '"');
       rex::cvar::SetFlagByName(name, value);
+    }
+    for (const auto& [name, literal] : next_launch) {
+      host_config_->Set(name, literal);
     }
     if (!host_config_->Save()) {
       REXLOG_ERROR("Settings: could not write {}", rex::path_to_utf8(host_config_->path()));
@@ -1805,6 +1980,7 @@ void PinyonShiftApp::OnPostLaunchModule(rex::system::XThread* thread) {
   rex::cs_scheduler::Actor scheduled(rex::cs_scheduler::kMain);
   const std::string thread_id = thread ? std::to_string(thread->thread_id()) : "none";
   pinyon_shift::diagnostics::RecordEvent("guest.thread.prepared", {{"thread_id", thread_id}});
+  pinyon_shift::native_renderer::ApplySceneSize();
   pinyon_shift::fh1_render_test::Start(
       runtime() ? runtime()->graphics_system() : nullptr, &app_context(),
       window(), [this] { OnWindowCloseRequested(); });
@@ -1834,6 +2010,7 @@ bool PinyonShiftApp::OnWindowCloseRequested() {
   pinyon_shift::mod::NotifyShutdown();
   pinyon_shift::ui::WaitForPhoto();
   save_backups_.reset();
+  ExportSaveSync();
   pinyon_shift::platform::RestoreDisplayHdr();
   RecordShutdownOnce();
 #ifdef PINYON_SHIFT_PGO_GENERATE
@@ -1845,7 +2022,31 @@ bool PinyonShiftApp::OnWindowCloseRequested() {
   return true;
 }
 
+void PinyonShiftApp::ExportSaveSync() {
+  // The title has stopped: publish the save as it was left (also when
+  // backups are off, or a SAVE SYNC choice changed what to publish).
+  if (!save_sync_) return;
+  save_sync_->StopWatching();
+  save_sync_->Export(pinyon_shift::diagnostics::StateRoot() / "user");
+  save_sync_.reset();
+}
+
+void PinyonShiftApp::PostToast(std::string heading, std::string title, std::string detail) {
+  if (!window()) return;
+  window()->app_context().CallInUIThreadDeferred(
+      [this, heading = std::move(heading), title = std::move(title),
+       detail = std::move(detail)]() mutable {
+        if (!EnsureHostUi()) return;
+        pinyon_shift::hostui::HostUi::ToastSpec spec;
+        spec.heading = std::move(heading);
+        spec.title = std::move(title);
+        spec.detail = std::move(detail);
+        host_ui_->ShowToast(std::move(spec));
+      });
+}
+
 void PinyonShiftApp::OnShutdown() {
+  pinyon_shift::cvar_cycle::Stop();
 #if !defined(__ANDROID__)
   rex::ui::UnregisterBind("bind_frame_inspector");
   frame_inspector_.reset();
@@ -1890,6 +2091,7 @@ void PinyonShiftApp::OnShutdown() {
   achievement_icons_.reset();
   achievement_ui_state_.reset();
   save_backups_.reset();
+  ExportSaveSync();
   pinyon_shift::fh1_render_test::Stop();
   pinyon_shift::native_renderer::UninstallShaderCapture(
       runtime() ? runtime()->graphics_system() : nullptr);

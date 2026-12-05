@@ -1,5 +1,52 @@
 # Changelog
 
+## 0.9.5 - 2026-11-19
+
+- New (experimental): Windows PCs whose GPU has Direct3D feature level
+  11_0 but no Vulkan 1.3 driver start on a Direct3D 11 renderer instead of
+  failing; 1x resolution only.
+
+## 0.9.4 - 2026-11-19
+
+- Fixed: Windows setup failed its C++23 check with Visual Studio 18.12
+  (MSVC 14.52); it now builds with an installed toolset that accepts the
+  pinned Clang.
+- The release includes the Windows prebuilt kit, LLVM and host objects
+  again (0.9.3 shipped without them).
+
+## 0.9.3 - 2026-11-19
+
+- Fixed: the Android game closed a second after Play on devices using
+  the system's Adreno or Mali driver (#1101, #1107).
+- Fixed: Windows setup stopped with exit code 87 when updating an
+  existing Visual Studio 18 install.
+
+## 0.9.2 - 2026-11-18
+
+- Faster: ULTRA LOW 30, LOW-SPEC 60 and BALANCED 40 use cheaper shader
+  math on Windows; on an Intel UHD 620 the GPU frame took 26-32 % less.
+
+## 0.9.1 - 2026-11-17
+
+- Fixed: setup stopped on the first build after updating to 0.9.0 with
+  "modified since the precompiled header" (#1096, #1097, #1098).
+
+## 0.9.0 - 2026-11-17
+
+- New: frame generation with FSR 3 and DLSS on Windows, Linux and the
+  Steam Deck, with the HUD kept sharp and HDR supported.
+- New: ambient occlusion, FRAME RATE up to 240 fps as one setting, save
+  sync through a folder-sync app and a 540p scene resolution (#1070).
+- New: resolution scale, MSAA and texture size apply without a restart;
+  loading screens end when loading does; the idle mouse pointer hides
+  (#1076); experimental Linux ARM64 builds from source, built in CI.
+- Faster: one-pass scene tiles, native scene culling, 2 MiB code pages and
+  earlier LODs on Linux and the Steam Deck; audio updates at 30 Hz.
+- Fixed: the Android build after downloading host objects (#1041, #1042,
+  #1045, #1072); v4 setup on upgraded Linux and macOS installs (#1046,
+  #1079, #1081); macOS on Python 3.9 (#1051) and exFAT drives (#1052,
+  #1053); interrupted ShiftGlue downloads; setup from PowerShell 7.
+
 ## 0.8.2 - 2026-11-07
 
 - Fixed: Windows setup from a disc image stopped on a missing

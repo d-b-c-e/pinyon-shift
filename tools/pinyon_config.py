@@ -44,7 +44,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import pinyon_common as common  # noqa: E402
 
-SCHEMA = 29
+SCHEMA = 30
 
 # --- host-config.ps1 ------------------------------------------------------------------
 
@@ -116,10 +116,10 @@ def backup_config(path: Path) -> str | None:
 
 DEFAULT_CONFIG = """\
 # Pinyon Shift host configuration.
-# Schema 29 writes every keyboard bind (#432); schema 28 supports only Vulkan with the split GPU commands thread; schema 26
+# Schema 30 turns the presentation limit off; schema 29 writes every keyboard bind (#432); schema 28 supports only Vulkan with the split GPU commands thread; schema 26
 # stops re-uploading CPU-written memory every frame; schema 25 keeps one
 # occlusion-query path; schema 24 retired the renderer choice.
-pinyon_shift_config_schema = 29
+pinyon_shift_config_schema = 30
 input_backend = "sdl"
 hid_mappings_file = "gamecontrollerdb.txt"
 mnk_mode = true
@@ -293,6 +293,17 @@ PRESET_DEFAULTS = {
     "pinyon_shift_fh1_env_map_rate": "1", "fh1_untile_predicated_tiling": "false",
 }
 
+# On Windows the cheap presets also turn on the shader translation settings
+# measured on a UHD 620 (settings_menu.cpp, GRAPHICS PRESET); the others set
+# them back to the SDK's desktop defaults.
+_SHADER_MATH = ("spirv_specialize_texture_signs", "spirv_fast_pixel_math",
+                "spirv_implicit_lod_2d")
+if common.WINDOWS:
+    for _preset, _settings in GAME_PRESETS.items():
+        _on = _preset in ("ultra_low_30", "low_spec_60", "balanced_40")
+        _settings.update({name: "true" if _on else "false" for name in _SHADER_MATH})
+    PRESET_DEFAULTS.update({name: "false" for name in _SHADER_MATH})
+
 ANISOTROPY_TO_OVERRIDE = {0: -1, 4: 3, 8: 4, 16: 5}
 OVERRIDE_TO_ANISOTROPY = {3: 4, 4: 8, 5: 16}
 
@@ -308,7 +319,11 @@ def to_int(value: str | None) -> int:
 def default_config() -> str:
     """The defaults in the platform's line ending, as set-graphics-experiment.ps1
     (a CRLF file on Windows) writes them."""
-    return DEFAULT_CONFIG.replace("\n", "\r\n") if common.WINDOWS else DEFAULT_CONFIG
+    if not common.WINDOWS:
+        return DEFAULT_CONFIG
+    # LOW-SPEC 60's shader translation on Windows, as the game's new config.
+    text = DEFAULT_CONFIG + "".join(f"\n{name} = true" for name in _SHADER_MATH)
+    return text.replace("\n", "\r\n")
 
 
 def game_preset_of(text: str) -> str:
@@ -413,6 +428,10 @@ def apply_settings(text: str, options: dict) -> str:
         for key, value in SCHEMA_28_KEYS.items():
             if not has_setting(text, key):
                 text = set_value(text, key, f'"{value}"')
+    # Schema 30 turns the host presentation limit off: the game's one FRAME
+    # RATE row sets only the render limit (src/pinyon_shift_app.cpp).
+    if schema < 30:
+        text = set_value(text, "host_present_fps_limit", "0")
     text = set_value(text, "pinyon_shift_config_schema", str(SCHEMA))
     text = set_value(text, "pinyon_shift_fh1_source_presentation", "true")
     if not has_setting(text, "xma_relaxed_padding_admission"):

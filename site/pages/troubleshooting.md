@@ -29,7 +29,15 @@ On Windows, setup clones ShiftGlue with its own Git, which checks certificates a
 
 Restart Windows after a Build Tools install, free the space the error lists for each drive (about 30 GB on the install drive, plus 3 GB on the Windows drive, or 11 GB there while the Build Tools are missing; see [Install location](install.md#install-location)), and close any running game before trying again. When a step fails, the launcher shows which one, its exit code and the first real compiler, CMake or file-copy error, with a hint for common causes: a full disk, low memory, antivirus, a file in use. The same report is saved in `.local/logs/setup-error.json`. Attach it to a bug report; the final "build failed" line alone can't identify the cause.
 
-When the Visual Studio Installer stops, the error gives its exit code and, for the common ones, the reason: the installer or Visual Studio is already open, or another installation is running. The installer's own logs, the `dd_*.log` files in `%TEMP%`, explain the other codes. The launcher copies the ones from the failed attempt to `.local/logs/build-tools-installer`; attach them with `setup-error.json`. If the installer keeps failing, open **Visual Studio Installer** from the Start menu, repair or remove an incomplete Build Tools install, and restart Windows. Or install the Build Tools yourself with **Desktop development with C++**; the launcher uses an existing install.
+When the Visual Studio Installer stops, the error gives its exit code and, for the common ones, the reason: the installer or Visual Studio is already open, or another installation is running. The installer's own logs, the `dd_*.log` files in `%TEMP%`, explain the other codes. Exit code 87 with `Option 'wait' is unknown` in those logs came from Visual Studio Installer 4.12 (Visual Studio 18), which no longer accepts an option setup passed when updating an existing Visual Studio; setup leaves it out from 0.9.3. With Visual Studio 18.12 or newer, setup could stop at the C++23 check with `STL1000: Unexpected compiler version, expected Clang 22 or newer`: its C++ library (MSVC 14.52) wants a newer Clang than the one setup pins. From 0.9.4 setup builds with the newest installed MSVC toolset that takes the pinned Clang, and adds the MSVC 14.44 toolset to Visual Studio 18 when none does. The launcher copies the ones from the failed attempt to `.local/logs/build-tools-installer`; attach them with `setup-error.json`. If the installer keeps failing, open **Visual Studio Installer** from the Start menu, repair or remove an incomplete Build Tools install, and restart Windows. Or install the Build Tools yourself with **Desktop development with C++**; the launcher uses an existing install.
+
+## "Modified since the precompiled header" after an update
+
+0.9.0's setup could stop on its first build after an update with `file '…' has been modified since the precompiled header '…cmake_pch.hxx.pch' was built` (the file is a ShiftGlue header, or an MSVC header when Windows updated the Build Tools). The kit's files are unpacked with a fixed 1980 date, so the build tool saw nothing newer than the old build and reused a precompiled header made from the previous kit or compiler. Setup now dates freshly unpacked kit files to the install time and deletes the precompiled headers when the kit, the compiler or the MSVC version changes, so the next build makes them again. With 0.9.0 itself, delete the build folder the error names, such as `out/build/win-amd64-release` (`linux-amd64-release` or `macos-arm64-release` on Linux and Macs, `win-amd64-v4` for the title update build; on a Mac, Finder hides `.local`, so press Cmd+Shift+. to show it), and start setup again.
+
+## Android closes a second after Play (0.9.0 to 0.9.2)
+
+On 0.9.0 to 0.9.2 the Android game can close about a second after Play, before the title screen, on devices that use the system's own Adreno or Mali Vulkan driver (reported on an AYN Odin 2 and an Anbernic RG557: [#1101](https://github.com/arcanite24/pinyon-shift/issues/1101), [#1107](https://github.com/arcanite24/pinyon-shift/issues/1107)). Since the frame generation work, the window's drawing pass started without the colour it clears to, and those drivers read the missing colour as a null pointer. The Mesa Turnip driver the app picks on some Snapdragon devices did not mind, which is why our Odin 2 Portal never showed it. 0.9.3 passes the colour again. On 0.9.0 to 0.9.2, add the line `present_render_pass_clear = false` to `state/config/pinyon_shift.toml` in the app's folder (`Android/data/studio.deimos.pinyonshift/files`); it only skips clearing the window before each frame, which the game's picture covers anyway.
 
 ## A portable install can't start or build
 
@@ -38,7 +46,7 @@ When the Visual Studio Installer stops, the error gives its exit code and, for t
 
 ## The game doesn't start
 
-Update the GPU driver and check that the GPU supports Vulkan 1.3. To reset the runtime settings, delete `.local/preview/config/pinyon_shift.toml`. If security software quarantines the executable, follow [the detection reporting steps](#defender-reports-a-trojan-or-quarantines-a-file).
+Update the GPU driver and check that the GPU supports Vulkan 1.3. On Windows, when no GPU has a Vulkan 1.3 driver but one has Direct3D feature level 11_0, the game starts on the experimental [Direct3D 11 backend](renderer.md#direct3d-11) instead; if that fails, the message says so and `logs/runtime.log` in the state folder names the step. To reset the runtime settings, delete `.local/preview/config/pinyon_shift.toml`. If security software quarantines the executable, follow [the detection reporting steps](#defender-reports-a-trojan-or-quarantines-a-file).
 
 ## A white window after the first screen
 
@@ -80,11 +88,15 @@ Vulkan prepares shaders during setup, and stores any new ones it meets during pl
 
 ## The picture tears
 
-With **F6 > DISPLAY > VSYNC** on, the game presents without tearing on both Vulkan and Direct3D 12, and the change applies at once. With it off, Vulkan presents as soon as a frame is ready and may tear. On a G-SYNC or FreeSync display keep VSYNC on as well: with it off and **FRAME RATE LIMIT** at the display's refresh rate (120 at 120 Hz), frames that come a little early are above the variable-refresh range and tear. Overlays that hook the game's presentation, such as RivaTuner or OBS's game capture, can add tearing or hitches of their own: close them to compare.
+With **F6 > DISPLAY > VSYNC** on, the game presents without tearing on both Vulkan and Direct3D 12, and the change applies at once. With it off, Vulkan presents as soon as a frame is ready and may tear. On a G-SYNC or FreeSync display keep VSYNC on as well: with it off and **FRAME RATE** at the display's refresh rate (120 at 120 Hz), frames that come a little early are above the variable-refresh range and tear. Overlays that hook the game's presentation, such as RivaTuner or OBS's game capture, can add tearing or hitches of their own: close them to compare.
 
 ## A resolution scale error at startup
 
 The renderer supports 1x, 2x, 3x and 4x, the same horizontally and vertically. Pick a supported scale in the launcher, or delete `pinyon_shift.toml` to reset.
+
+## Settings ignored at startup
+
+The game reads `pinyon_shift.toml` as TOML, and a file that does not parse applies none of its settings: the game starts on the built-in defaults (no FRAME RATE limit, 1x scale, presents capped at 60), which on a 120 Hz display renders 120 frames and shows 60. The log now says so (`Config ... does not parse`, with the line). Development builds from 2026-11-16 wrote **FRAME GENERATION** as `present_frame_generation = off` without quotes, which caused this; the game now quotes that line at startup and keeps the old file as `pinyon_shift.toml.framegeneration.bak`.
 
 ## A hang after changing display or graphics settings
 

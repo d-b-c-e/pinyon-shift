@@ -18,6 +18,9 @@
     "repair_components": [
       "Microsoft.VisualStudio.Component.VC.Tools.x86.x64",
       "Microsoft.VisualStudio.Component.Windows11SDK.22621"
+    ],
+    "repair_components_vs18": [
+      "Microsoft.VisualStudio.Component.VC.14.44.17.14.x86.x64"
     ]
   },
   "msvc_sysroot": {
@@ -185,7 +188,7 @@
   },
   "rexglue": {
     "repository": "https://github.com/arcanite24/shiftglue-sdk",
-    "revision": "101ad468f1398646ecf74a6dcdead772cbe08624",
+    "revision": "0c2187cbdc1857029550f510f4d3d5bee36a57a6",
     "submodule_path": "thirdparty/shiftglue-sdk",
     "fallback_path": ".local/rexglue"
   }

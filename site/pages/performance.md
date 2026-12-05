@@ -33,6 +33,8 @@ The scripted race (`fh1-race-sync`) is the heaviest route. Measured over its bus
 
 At a 60 fps limit, 2x with MSAA holds a 16.66 ms median (p95 17.04 ms).
 
+The 120 limit hides little. With the limit at 240 from the race start, vsync off, 2x with MSAA ran 8.1-9.8 ms a frame in 400-frame windows of 5,200-7,100 draws (median about 8.5 ms, 118 fps; two runs, 2026-11-12). The frame is CPU-bound: the draw recorder thread is busy 7.5-8.2 ms of it, about 1.2 µs a draw, and the GPU commands thread spends about 1.9 ms waiting on the game's GPU-to-CPU callbacks, time the recorder still needs. Lowering the GPU's work therefore leaves the frame time unchanged on this PC.
+
 At 3x with full 4x MSAA, the Vulkan depth-alias optimization saves a median 1.092 ms of executor GPU time on this RTX 4080, range 0.798–1.321 ms across 12 disjoint in-run blocks in both toggle orders. It is enabled automatically; MSAA-off and two-host-sample storage keep their existing path. The advanced setting `fh1_shared_depth_alias = false` in `pinyon_shift.toml` restores the previous path. [Conditions and image checks](renderer.md#edram-and-resolves).
 
 ## The title update build
@@ -93,7 +95,7 @@ One 2017-era laptop with two GPUs: Intel Core i5-8250U (4 cores, 8 threads), 15.
 
 Neither GPU reaches its target, so this machine is below what the presets support. The Ultra Low 30 rows count only 335 and 574 frames, so they are thin. On the Intel GPU the recorder thread takes 14 to 24 ms a frame, so the CPU limits it as well as the GPU.
 
-The 930MX has a median frame time at or below the Intel's, but about one frame in seven takes 550 to 700 ms, which is why its p95 is so high. These stalls come from showing the window, not from drawing: with the window hidden none occurred in 90 seconds and the median was 55 ms. Turning vsync off cut them to a third, windowed mode and the number of swapchain images did not change them, and timing every presenter and queue call found none that blocked. The wait is below the graphics API, probably in the driver's hand-off from the 930MX to the Intel GPU that drives the display; that is a guess from one machine. On this laptop the Intel GPU is the better choice, which the game can be told with `vulkan_device = 1`. The records are in [benchmarks/low-spec/2026-10-29](https://github.com/arcanite24/pinyon-shift/tree/dev/benchmarks/low-spec/2026-10-29) and the method in [docs/LOW_SPEC_BACKLOG.md](https://github.com/arcanite24/pinyon-shift/blob/dev/docs/LOW_SPEC_BACKLOG.md).
+The 930MX has a median frame time at or below the Intel's, but about one frame in seven takes 550 to 700 ms, which is why its p95 is so high. These stalls come from showing the window, not from drawing: with the window hidden none occurred in 90 seconds and the median was 55 ms. Turning vsync off cut them to a third, windowed mode and the number of swapchain images did not change them, and timing every presenter and queue call at a 20 ms threshold found one call over it (a 122 ms present) across 72-81 stall frames a run. The wait is below the graphics API, probably in the driver's hand-off from the 930MX to the Intel GPU that drives the display; that is a guess from one machine. On this laptop the Intel GPU is the better choice, which the game can be told with `vulkan_device = 1`. The records are in [benchmarks/low-spec/2026-10-29](https://github.com/arcanite24/pinyon-shift/tree/dev/benchmarks/low-spec/2026-10-29) and the method in [docs/LOW_SPEC_BACKLOG.md](https://github.com/arcanite24/pinyon-shift/blob/dev/docs/LOW_SPEC_BACKLOG.md).
 
 ## Android
 

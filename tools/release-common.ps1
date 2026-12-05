@@ -369,6 +369,10 @@ function Install-PinyonMsvcSysroot {
         [IO.Directory]::Move($inner[0].FullName, $xwinRoot)
         Remove-PinyonTree -Path $staging
     }
+    # xwin needs the Visual C++ runtime, which only the kit brings to a PC
+    # without Visual Studio.
+    $kit = Install-PinyonShiftGlueKit
+    if ($kit) { Copy-PinyonKitRuntime -KitRoot $kit -Destination $xwinRoot }
     $root = Resolve-PinyonLocalPath -RelativePath $sysroot.install_path
     # xwin renames unpacked files into the output, which fails across drives
     # (os error 17), so the cache sits beside the sysroot, not in downloads.
@@ -921,6 +925,9 @@ int main() { return GetTickCount() == 0 && GetDesktopWindow() == nullptr; }';
             $exitCode = $LASTEXITCODE
             $ErrorActionPreference = $previousPreference
             if ($exitCode -ne 0) {
+                # The compiler's own words: CI logs and a pasted console show
+                # only the message, and setup-error.json isn't always at hand.
+                $output | Select-Object -First 20 | ForEach-Object { Write-Host "    $_" }
                 $failure = [Exception]::new("The selected $($probe.Name) failed its build capability check. $($probe.Hint)")
                 $failure.Data['step'] = "Check $($probe.Name)"
                 $failure.Data['exit_code'] = $exitCode
@@ -1024,11 +1031,72 @@ function Get-PinyonShiftGlueKitRoot {
     if ($kit.shiftglue_revision -ne $config.rexglue.revision -or $kit.platform -ne 'windows-x64') { return $null }
     $kitRoot
 }
+# Copies the kit's Microsoft C++ runtime DLLs (redist/) beside the programs
+# in a folder that need it, without replacing any. A PC without the Visual C++
+# redistributable has no VCRUNTIME140.dll: the kit's rexglue.exe and xwin.exe
+# fail to start there (0xC0000135) without app-local copies.
+function Copy-PinyonKitRuntime {
+    param([Parameter(Mandatory)] [string]$KitRoot, [Parameter(Mandatory)] [string]$Destination)
+    $redist = Join-Path $KitRoot 'redist'
+    if (-not (Test-Path -LiteralPath $redist)) { return }
+    foreach ($dll in Get-ChildItem -LiteralPath $redist -Filter '*.dll') {
+        $target = Join-Path $Destination $dll.Name
+        if (-not (Test-Path -LiteralPath $target)) { Copy-Item -LiteralPath $dll.FullName -Destination $target }
+    }
+}
+# Gives an unpacked release archive the current time, once per key. The
+# archives store a fixed 1980 date so they are reproducible, and unpacked files
+# keep it: a kit header that changed with an update then looks older than the
+# objects and precompiled headers built from the old one, Ninja rebuilds none
+# of them, and clang stops with "has been modified since the precompiled header
+# was built" (#1097, #1098).
+function Update-PinyonUnpackedTimes {
+    param([Parameter(Mandatory)] [string]$Root, [Parameter(Mandatory)] [string]$Key)
+    $stamp = Join-Path $Root '.pinyon-fresh'
+    if ((Test-Path -LiteralPath $stamp -PathType Leaf) -and
+        (Get-Content -LiteralPath $stamp -Raw).Trim() -eq $Key) {
+        return
+    }
+    $now = [DateTime]::UtcNow
+    foreach ($file in [IO.Directory]::EnumerateFiles($Root, '*', [IO.SearchOption]::AllDirectories)) {
+        try { [IO.File]::SetLastWriteTimeUtc($file, $now) } catch { }
+    }
+    Set-Content -LiteralPath $stamp -Value $Key -Encoding ascii
+}
+# Removes a build tree's precompiled headers when the compiler setup they were
+# made with changed: the kit or pinned revision, the LLVM or the MSVC headers
+# (the xwin sysroot's version). Clang refuses a PCH from another MSVC version
+# (#1096) or whose headers changed size (#1097), and Ninja sees neither. A tree
+# without the record (built before it existed) loses its PCHs once.
+function Remove-PinyonStalePch {
+    param([Parameter(Mandatory)] [string]$BuildDirectory)
+    if (-not (Test-Path -LiteralPath $BuildDirectory -PathType Container)) { return }
+    $config = Get-PinyonReleaseToolchain
+    $kit = ''
+    $manifest = Join-Path (Resolve-PinyonLocalPath -RelativePath '.local/shiftglue-kit') 'kit.json'
+    if (Test-Path -LiteralPath $manifest -PathType Leaf) {
+        $kit = [string](Get-Content -LiteralPath $manifest -Raw | ConvertFrom-Json).shiftglue_revision
+    }
+    $key = "kit=$kit;revision=$($config.rexglue.revision);llvm=$($config.llvm.version);msvc=$env:VCToolsVersion"
+    $record = Join-Path $BuildDirectory '.pinyon-pch-key'
+    if ((Test-Path -LiteralPath $record -PathType Leaf) -and
+        (Get-Content -LiteralPath $record -Raw).Trim() -eq $key) {
+        return
+    }
+    foreach ($pch in [IO.Directory]::EnumerateFiles($BuildDirectory, 'cmake_pch*.pch', [IO.SearchOption]::AllDirectories)) {
+        try { [IO.File]::Delete($pch) } catch { }
+    }
+    Set-Content -LiteralPath $record -Value $key -Encoding ascii
+}
 # Downloads and unpacks the pinned kit. Returns its folder, or $null (with the
 # reason on the warning stream) so setup can fall back to the source tree.
 function Install-PinyonShiftGlueKit {
     $existing = Get-PinyonShiftGlueKitRoot
-    if ($existing) { return $existing }
+    if ($existing) {
+        Update-PinyonUnpackedTimes -Root $existing -Key (Get-PinyonReleaseToolchain).rexglue.revision
+        Copy-PinyonKitRuntime -KitRoot $existing -Destination (Join-Path $existing 'bin')
+        return $existing
+    }
     $entry = Get-PinyonShiftGlueKitEntry
     if ($null -eq $entry) { return $null }
     $kitRoot = Resolve-PinyonLocalPath -RelativePath '.local/shiftglue-kit'
@@ -1048,7 +1116,12 @@ function Install-PinyonShiftGlueKit {
         Write-Warning "The prebuilt ShiftGlue kit could not be installed; building ShiftGlue from source instead. $($_.Exception.Message)"
         return $null
     }
-    Get-PinyonShiftGlueKitRoot
+    $installed = Get-PinyonShiftGlueKitRoot
+    if ($installed) {
+        Update-PinyonUnpackedTimes -Root $installed -Key (Get-PinyonReleaseToolchain).rexglue.revision
+        Copy-PinyonKitRuntime -KitRoot $installed -Destination (Join-Path $installed 'bin')
+    }
+    $installed
 }
 # TP-3 host split: the release's prebuilt host objects for a variant (base or
 # v4), pinned like the kit by tools/apply-prebuilt-pins.py.
@@ -1087,6 +1160,7 @@ function Install-PinyonHostObjects {
         Remove-PinyonTree -Path $target
         Move-Item -LiteralPath $children[0].FullName -Destination $target
         Remove-PinyonTree -Path $staging
+        Update-PinyonUnpackedTimes -Root $target -Key $entry.sha256
         Set-Content -LiteralPath $stamp -Value $entry.sha256 -Encoding ascii
     }
     catch {
@@ -1147,6 +1221,34 @@ function Assert-PinyonDownloadHosts {
     }
 }
 
+# The newest MSVC toolset under a Visual Studio whose STL accepts the pinned
+# Clang, or $null when none does. Each STL names the oldest Clang it takes
+# in yvals_core.h ("expected Clang 22 or newer."); MSVC 14.52 (Visual Studio
+# 18.12) wants Clang 22 and rejects the pinned 20 with STL1000, while the
+# 14.44 toolset Visual Studio 18 can install beside it takes Clang 19.
+function Get-PinyonMsvcToolsetForClang {
+    param(
+        [Parameter(Mandatory)] [string]$VisualStudioRoot,
+        [Parameter(Mandatory)] [int]$ClangMajor
+    )
+    $tools = Join-Path $VisualStudioRoot 'VC/Tools/MSVC'
+    if (-not (Test-Path -LiteralPath $tools -PathType Container)) { return $null }
+    $toolsets = @(Get-ChildItem -LiteralPath $tools -Directory |
+        Where-Object { $_.Name -match '^\d+(\.\d+)+$' } |
+        Sort-Object { [version]$_.Name } -Descending)
+    foreach ($toolset in $toolsets) {
+        $header = Join-Path $toolset.FullName 'include/yvals_core.h'
+        if (-not (Test-Path -LiteralPath $header -PathType Leaf)) { continue }
+        $required = Select-String -LiteralPath $header -Pattern 'expected Clang (\d+)' |
+            Select-Object -First 1
+        # An STL that names no Clang minimum makes no claim either way.
+        if ($null -eq $required -or [int]$required.Matches[0].Groups[1].Value -le $ClangMajor) {
+            return $toolset.Name
+        }
+    }
+    $null
+}
+
 function Enter-PinyonBuildEnvironment {
     # Some systems have no ComSpec (#541); cmd.exe is always in the system
     # folder, and the tools the build starts inherit the repaired value.
@@ -1169,6 +1271,17 @@ function Enter-PinyonBuildEnvironment {
     else {
         $vsRoot = Get-PinyonVisualStudioRoot
         $devCmd = Join-Path $vsRoot 'Common7/Tools/VsDevCmd.bat'
+        # The default toolset unless its STL refuses the pinned Clang; then the
+        # newest one that takes it (Get-PinyonMsvcToolsetForClang).
+        $devCmdArguments = '-arch=x64 -host_arch=x64'
+        $clangMajor = [int]($config.llvm.version -split '\.')[0]
+        $toolset = Get-PinyonMsvcToolsetForClang -VisualStudioRoot $vsRoot -ClangMajor $clangMajor
+        $newest = Get-ChildItem -LiteralPath (Join-Path $vsRoot 'VC/Tools/MSVC') -Directory -ErrorAction SilentlyContinue |
+            Where-Object { $_.Name -match '^\d+(\.\d+)+$' } | Sort-Object { [version]$_.Name } -Descending |
+            Select-Object -First 1
+        if ($toolset -and $newest -and $toolset -ne $newest.Name) {
+            $devCmdArguments += " -vcvars_ver=$toolset"
+        }
         $inheritedPath = $env:PATH
         $inheritedTemp = $env:TEMP
         $inheritedTmp = $env:TMP
@@ -1186,7 +1299,7 @@ function Enter-PinyonBuildEnvironment {
             # would end the function before the exit code is known.
             $previousPreference = $ErrorActionPreference
             $ErrorActionPreference = 'Continue'
-            $output = @(& $env:ComSpec /d /s /c "`"$devCmd`" -arch=x64 -host_arch=x64 && echo $marker&& set" 2>&1 |
+            $output = @(& $env:ComSpec /d /s /c "`"$devCmd`" $devCmdArguments && echo $marker&& set" 2>&1 |
                 ForEach-Object { $_.ToString() })
             $devCmdExit = $LASTEXITCODE
             $ErrorActionPreference = $previousPreference
@@ -1207,7 +1320,7 @@ function Enter-PinyonBuildEnvironment {
                 "VsDevCmd: $devCmd")
             $failure.Data['step'] = 'Initialize the Microsoft x64 build environment'
             $failure.Data['exit_code'] = $devCmdExit
-            $failure.Data['command'] = "`"$devCmd`" -arch=x64 -host_arch=x64"
+            $failure.Data['command'] = "`"$devCmd`" $devCmdArguments"
             $failure.Data['error_excerpt'] = [string[]]$devCmdOutput
             throw $failure
         }
