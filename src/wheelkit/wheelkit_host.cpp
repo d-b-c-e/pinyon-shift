@@ -48,7 +48,7 @@ WK_FUNCTIONS(X)
 #undef X
 
 // This build's version, by Wheelkit's scheme (games/forza-horizon in the Wheelkit repository), not upstream's.
-constexpr const char* kVersion = "0.9.9-alpha";
+constexpr const char* kVersion = "0.9.10-alpha";
 // The game's force level: what reaches the wheel at Steering strength 50 as a share of what the game asks for
 // (forceTune.gain; art of rally at 50 is the reference). 0.4 from the owner's drive of 2026-11-21 23:10 at 0.8 (118 s
 // above 12 km/h: p95 0.59, p99 0.76, peak 0.80 against art of rally's 0.284, 0.404, 0.936; "much too strong", issue
@@ -261,14 +261,19 @@ class WheelDriver final : public rex::input::InputDriver, public rex::input::xin
       auto held = [&](int action) { return s.held[action] != 0; };
       uint16_t buttons = 0;
       // FH1's wheel layout 1 (upstream's launcher, BindingModel.cs): RB shift up, LB down, B handbrake, A clutch
-      // button and confirm in menus, Y rewind, BACK the view, START pause, LS horn, RS look back, the D-pad.
+      // button and confirm in menus, Y rewind, BACK the view, START pause, LS horn, RS look back, the D-pad. The right
+      // stick carries the clutch and the H shifter's gear in this layout, so there is no free look to put My rig's look on.
       if (held(WK_ACTION_CONFIRM)) buttons |= X_INPUT_GAMEPAD_A;
       if (held(WK_ACTION_BACK) || held(WK_ACTION_HANDBRAKE) || s.handbrake > 0.5f) buttons |= X_INPUT_GAMEPAD_B;
       if (held(WK_ACTION_START)) buttons |= X_INPUT_GAMEPAD_START;
       if (held(WK_ACTION_CAMERA)) buttons |= X_INPUT_GAMEPAD_BACK;
       if (held(WK_ACTION_SHIFT_UP)) buttons |= X_INPUT_GAMEPAD_RIGHT_SHOULDER;
       if (held(WK_ACTION_SHIFT_DOWN)) buttons |= X_INPUT_GAMEPAD_LEFT_SHOULDER;
-      if (held(WK_ACTION_RESET)) buttons |= X_INPUT_GAMEPAD_Y;
+      // Y is the game's rewind: My rig's Rewind (FH1 has no reset of its own; until 0.9.10 Reset car pressed it).
+      if (p_wk_input_action(WK_ACTION_REWIND, nullptr)) {
+        buttons |= X_INPUT_GAMEPAD_Y;
+        if (!rewind_logged_) rewind_logged_ = true, Log("forza-horizon: Rewind (My rig) reached the pad's Y, the game's rewind");
+      }
       if (held(WK_ACTION_HORN)) buttons |= X_INPUT_GAMEPAD_LEFT_THUMB;
       if (held(WK_ACTION_LOOK_BACK)) buttons |= X_INPUT_GAMEPAD_RIGHT_THUMB;
       if (held(WK_ACTION_NAV_UP)) buttons |= X_INPUT_GAMEPAD_DPAD_UP;
@@ -351,7 +356,7 @@ class WheelDriver final : public rex::input::InputDriver, public rex::input::xin
   }
 
   std::mutex mutex_;
-  bool shifter_ = false, moved_ = false, window_seen_ = true;
+  bool shifter_ = false, moved_ = false, window_seen_ = true, rewind_logged_ = false;
   uint32_t packet_ = 0;
   rex::input::X_INPUT_GAMEPAD pad_{};
   std::chrono::steady_clock::time_point last_poll_{}, last_cue_{}, last_force_log_{};
