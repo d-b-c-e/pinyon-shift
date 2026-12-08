@@ -48,7 +48,7 @@ WK_FUNCTIONS(X)
 #undef X
 
 // This build's version, by Wheelkit's scheme (games/forza-horizon in the Wheelkit repository), not upstream's.
-constexpr const char* kVersion = "0.9.10-alpha";
+constexpr const char* kVersion = "0.9.11-alpha";
 // The game's force level: what reaches the wheel at Steering strength 50 as a share of what the game asks for
 // (forceTune.gain; art of rally at 50 is the reference). 0.4 from the owner's drive of 2026-11-21 23:10 at 0.8 (118 s
 // above 12 km/h: p95 0.59, p99 0.76, peak 0.80 against art of rally's 0.284, 0.404, 0.936; "much too strong", issue
@@ -530,6 +530,12 @@ bool Start() {
       // the far mountains were cut by a straight line 208 guest rows down with the rest of them below it (issue
       // forza-horizon-0007).
       set("fh1_untile_predicated_tiling", "true");
+      // Upstream's native scene culling (on by default on Linux only): the render thread's per-pass culling of the
+      // scene's models and of the procedural models (grass, trees, crowds) in host code. It tests the same frustum
+      // planes as the title's own code, which the culling frustum override below widens for the side screens, so the
+      // outer ends stay drawn; same-load gate runs: 61 against 54 frames a second, seams continuous (issue
+      // forza-horizon-0010).
+      set("pinyon_shift_native_scene_cull", "true");
       for (const char* scale : {"draw_resolution_scale_x", "draw_resolution_scale_y"}) {
         const std::string value = rex::cvar::GetFlagByName(scale);
         if (value.empty() || value == "1") set(scale, "3");

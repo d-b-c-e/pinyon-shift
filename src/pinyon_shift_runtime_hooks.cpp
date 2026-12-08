@@ -1087,6 +1087,83 @@ extern "C" REX_FUNC(sub_82568CA8) {
 }
 #endif
 
+#if PINYON_SHIFT_WHEELKIT
+// Wheelkit, developer-only (issue forza-horizon-0012 in Wheelkit): the UI's float property setter. sub_82E73390 takes
+// r4 the element, r5 the property's key and f1 the value; the position wrappers sub_82E73C28 and sub_82E73C40 load
+// their key (0x834BE5E4 and 0x834BE71C) and tail-call it, so lr is the code that placed the element. While
+// %LOCALAPPDATA%\Wheelkit\forza-horizon\hud-probe.on exists (looked for every half second), one line every 2 s per
+// caller and key: how often, the range and the last value. A label the game places over a car or a place moves with
+// the view while the car turns: its caller is the code to correct for the three views. Off, the setter runs as is.
+namespace {
+struct HudProbeEntry {
+  uint32_t lr = 0, key = 0, element = 0;
+  uint64_t count = 0;
+  float low = 0.0f, high = 0.0f, last = 0.0f;
+};
+std::atomic<bool> g_hud_probe_on{false};
+std::atomic<int64_t> g_hud_probe_checked_ms{0};
+std::mutex g_hud_probe_mutex;
+std::unordered_map<uint64_t, HudProbeEntry> g_hud_probe_entries;
+int64_t g_hud_probe_flushed_ms = 0;
+
+void HudProbe(uint32_t lr, uint32_t element, uint32_t key, float value) {
+  const int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                             std::chrono::steady_clock::now().time_since_epoch())
+                             .count();
+  if (now_ms - g_hud_probe_checked_ms.load(std::memory_order_relaxed) > 500) {
+    g_hud_probe_checked_ms.store(now_ms, std::memory_order_relaxed);
+    const char* local = std::getenv("LOCALAPPDATA");
+    std::error_code error;
+    const bool on = local && std::filesystem::exists(
+                                 std::filesystem::path(local) / "Wheelkit" / "forza-horizon" / "hud-probe.on", error);
+    if (on != g_hud_probe_on.exchange(on, std::memory_order_relaxed)) {
+      pinyon_shift::wheelkit::Note(fmt::format("forza-horizon: hud probe {}", on ? "on" : "off"));
+    }
+  }
+  if (!g_hud_probe_on.load(std::memory_order_relaxed)) return;
+  std::vector<HudProbeEntry> lines;
+  {
+    std::lock_guard<std::mutex> lock(g_hud_probe_mutex);
+    HudProbeEntry& entry = g_hud_probe_entries[(uint64_t(lr) << 32) | key];
+    if (!entry.count) {
+      entry.lr = lr, entry.key = key, entry.low = value, entry.high = value;
+    }
+    entry.element = element;
+    ++entry.count;
+    entry.low = std::min(entry.low, value);
+    entry.high = std::max(entry.high, value);
+    entry.last = value;
+    if (now_ms - g_hud_probe_flushed_ms >= 2000) {
+      g_hud_probe_flushed_ms = now_ms;
+      for (const auto& [id, e] : g_hud_probe_entries) lines.push_back(e);
+      g_hud_probe_entries.clear();
+    }
+  }
+  if (lines.empty()) return;
+  // The ones that moved first, then the busiest; at most 60 lines a window.
+  std::sort(lines.begin(), lines.end(), [](const HudProbeEntry& a, const HudProbeEntry& b) {
+    const bool am = a.high - a.low > 0.5f, bm = b.high - b.low > 0.5f;
+    return am != bm ? am : a.count > b.count;
+  });
+  const uint32_t key_28 = LoadGuestU32(0x834BE5E4u), key_40 = LoadGuestU32(0x834BE71Cu);
+  size_t n = 0;
+  for (const HudProbeEntry& e : lines) {
+    if (++n > 60) break;
+    const char* name = e.key == key_28 ? "k28" : e.key == key_40 ? "k40" : "key";
+    pinyon_shift::wheelkit::Note(fmt::format(
+        "forza-horizon: hud probe: lr {:08X} {} {:08X} element {:08X} n {} range {:.2f}..{:.2f} last {:.2f}", e.lr,
+        name, e.key, e.element, e.count, e.low, e.high, e.last));
+  }
+}
+}  // namespace
+
+extern "C" REX_FUNC(__imp__sub_82E73390);
+extern "C" REX_FUNC(sub_82E73390) {
+  HudProbe(uint32_t(ctx.lr), ctx.r4.u32, ctx.r5.u32, float(ctx.f1.f64));
+  __imp__sub_82E73390(ctx, base);
+}
+#endif
+
 void PinyonShiftObserveGuestFileOpen(std::string_view guest_path) {
   if (guest_path.size() < 4) {
     return;
