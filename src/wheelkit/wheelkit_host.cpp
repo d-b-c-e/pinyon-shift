@@ -48,7 +48,7 @@ WK_FUNCTIONS(X)
 #undef X
 
 // This build's version, by Wheelkit's scheme (games/forza-horizon in the Wheelkit repository), not upstream's.
-constexpr const char* kVersion = "0.9.11-alpha";
+constexpr const char* kVersion = "0.9.12-alpha";
 // The game's force level: what reaches the wheel at Steering strength 50 as a share of what the game asks for
 // (forceTune.gain; art of rally at 50 is the reference). 0.4 from the owner's drive of 2026-11-21 23:10 at 0.8 (118 s
 // above 12 km/h: p95 0.59, p99 0.76, peak 0.80 against art of rally's 0.284, 0.404, 0.936; "much too strong", issue
@@ -86,6 +86,9 @@ void WK_CALL LogLine(const char*, void*) {}
 // corrections for ShiftGlue (rex::graphics::SetWkTripleViewsProvider).
 std::atomic<double> g_rig_fov_y{0.0};
 std::atomic<bool> g_three_views{false};
+// A screen without the gameplay camera (menus, the map, the rewind screen and its replay): the frame is the title's
+// own 16:9 on the centre screen, so the three views are off for it (issue forza-horizon-0018 in Wheelkit).
+std::atomic<bool> g_game_view_narrow{false};
 std::mutex g_projection_mutex;
 double g_projection[16] = {};
 bool g_have_projection = false;
@@ -703,7 +706,7 @@ void Attach(rex::ui::Presenter* presenter, const rex::ui::vulkan::VulkanDevice* 
 
 bool ViewFovY(double game_fov_y, double& fov_y) {
   const double seat = g_on ? g_rig_fov_y.load(std::memory_order_relaxed) : 0.0;
-  if (seat <= 0.0) return false;
+  if (seat <= 0.0 || g_game_view_narrow.load(std::memory_order_relaxed)) return false;
   constexpr double kDegree = 3.14159265358979323846 / 180.0;
   const int lens = g_view_lens.load(std::memory_order_relaxed);
   const double zoom = double(g_view_zoom.load(std::memory_order_relaxed)) * kDegree;
@@ -722,13 +725,27 @@ bool ViewFovY(double game_fov_y, double& fov_y) {
   }
   return true;
 }
-bool ThreeViews() { return g_three_views.load(std::memory_order_relaxed); }
+bool ThreeViews() {
+  return g_three_views.load(std::memory_order_relaxed) && !g_game_view_narrow.load(std::memory_order_relaxed);
+}
+
+void GameView(bool wide) {
+  if (!g_on || !g_three_views.load(std::memory_order_relaxed)) return;
+  if (g_game_view_narrow.exchange(!wide, std::memory_order_relaxed) == !wide) return;
+  // ShiftGlue draws every scene draw into the three thirds while wk_three_views is on: on the rewind screen (its own
+  // camera, not the gameplay one) the centre screen showed the three thirds squeezed into one 16:9 picture, bent at
+  // the thirds, at the seat's lens, and the side screens were black (issue forza-horizon-0018 in Wheelkit).
+  rex::cvar::SetFlagByName("wk_three_views", wide ? "true" : "false");
+  Log(wide ? "forza-horizon: the gameplay camera is back: three views"
+           : "forza-horizon: a screen without the gameplay camera (menus, the map, the rewind screen, a replay): the "
+             "game's own view and lens on the centre screen, three views off");
+}
 
 bool Telemetry(const telemetry::CarSample& sample) {
   if (!g_on) return false;
   // The three views drawn this frame, for the proof lines (the runtime counts views while they are asked for; ShiftGlue
   // keeps its corrections and asks only when the lens changes).
-  if (g_three_views.load(std::memory_order_relaxed)) {
+  if (ThreeViews()) {
     double projection[16];
     bool have = false;
     {

@@ -54,6 +54,10 @@ bool ViewFovY(double game_fov_y, double& fov_y);
 // True once the game draws three views over the rig's screens (ShiftGlue's wk_three_views on a spanned window): the
 // title's culling then keeps what the side screens see.
 bool ThreeViews();
+// The gameplay camera's view (wide) or a screen without it (menus, the map, the rewind screen and its replay): with
+// three views on, they are off for such a screen, which keeps the game's own view and lens on the centre screen
+// (UI thread, from the app's map-view switch).
+void GameView(bool wide);
 // The player's car's body vectors from its dynamics (+2832, +2848, +2864, +2880, +2896: x, y, z each).
 void Body(const float* vectors);
 // The game's view while the player drives (its camera controller's mode: 0 to 4 the player's views), or -1.
